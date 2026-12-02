@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 import { pool, q, migrate } from "./db.js";
 import { extractFile, joinTexts } from "./extract.js";
 import { generateQuestions } from "./generate.js";
-import { buildReport, buildStudentReport, sendMail, mailConfigured } from "./mail.js";
+import { buildReport, sendMail, mailConfigured } from "./mail.js";
+import { rateLimit, maxBody, securityHeaders, Semaphore } from "./security.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = process.env.PORT || 3000;
@@ -22,20 +23,26 @@ const LOGGED = new Set([
   "select_all", "resize", "reload", "fullscreen_enter", "key_press",
 ]);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
+const MAX_ATTEMPTS_PER_STUDENT = Number(process.env.MAX_ATTEMPTS_PER_STUDENT || 3); // per lab, per email
+const MAX_ATTEMPTS_PER_DAY = Number(process.env.MAX_ATTEMPTS_PER_DAY || 300); // whole site, protects the API budget
+const generation = new Semaphore(Number(process.env.GENERATION_CONCURRENCY || 4), 100);
 
 const app = express();
-app.set("trust proxy", true);
-app.use(express.json({ limit: "100kb" }));
-app.use((req, res, next) => {
-  res.setHeader("X-Frame-Options", "DENY");
-  res.setHeader("Referrer-Policy", "no-referrer");
-  next();
-});
+app.disable("x-powered-by");
+// Railway's edge is the single proxy in front of the app: take the client IP it appended,
+// not the left-most X-Forwarded-For value, which the client can forge.
+app.set("trust proxy", 1);
+app.use(securityHeaders);
+// whole class may sit behind one university NAT IP, so per-IP limits are generous;
+// per-token and per-student limits below do the precise work
+app.use("/api", rateLimit({ name: "ip", max: 600, windowMs: 60_000 }));
+app.use("/api/attempts/:token", rateLimit({ name: "token", max: 120, windowMs: 60_000, keyFn: (req) => req.params.token }));
+app.use(express.json({ limit: "20kb" }));
 app.use(express.static(path.join(__dirname, "..", "public"), { extensions: ["html"] }));
 
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 25 * 1024 * 1024, files: 30 },
+  limits: { fileSize: 20 * 1024 * 1024, files: 20, fields: 20, fieldSize: 400 * 1024 },
 });
 
 const fixName = (n) => Buffer.from(n, "latin1").toString("utf8"); // multer decodes names as latin1
@@ -48,16 +55,6 @@ const wrap = (fn) => (req, res) =>
 
 const httpError = (status, message) => Object.assign(new Error(message), { status, expose: true });
 
-// ---------- rate limit (per IP, submissions) ----------
-const hits = new Map();
-function rateLimit(ip, max = 8, windowMs = 60 * 60 * 1000) {
-  const now = Date.now();
-  const arr = (hits.get(ip) || []).filter((t) => now - t < windowMs);
-  if (arr.length >= max) return false;
-  arr.push(now);
-  hits.set(ip, arr);
-  return true;
-}
 
 // ---------- public: labs ----------
 app.get(
@@ -74,7 +71,9 @@ app.get(
 // ---------- student: submit work ----------
 app.post(
   "/api/attempts",
-  upload.array("files", 30),
+  rateLimit({ name: "submit", max: 60, windowMs: 60 * 60_000, message: "Забагато здач з цієї мережі. Спробуйте пізніше." }),
+  maxBody(50 * 1024 * 1024),
+  upload.array("files", 20),
   wrap(async (req, res) => {
     const labId = Number(req.body.labId);
     const name = String(req.body.name || "").trim().slice(0, 120);
@@ -83,11 +82,20 @@ app.post(
     if (!name || name.split(/\s+/).length < 2) throw httpError(400, "Вкажіть прізвище та ім'я");
     if (!EMAIL_RE.test(email)) throw httpError(400, "Вкажіть коректний email — на нього прийде результат");
     if (!req.files?.length) throw httpError(400, "Додайте файли лабораторної");
-    if (!rateLimit(req.ip)) throw httpError(429, "Забагато спроб з цього пристрою. Спробуйте пізніше.");
-
     const { rows: labs } = await q(`SELECT * FROM labs WHERE id=$1 AND active`, [labId]);
     const lab = labs[0];
     if (!lab) throw httpError(404, "Лабораторну не знайдено");
+
+    const { rows: cnt } = await q(
+      `SELECT
+         (SELECT count(*) FROM attempts WHERE lab_id=$1 AND student_email=$2 AND status<>'failed')::int AS mine,
+         (SELECT count(*) FROM attempts WHERE created_at > now() - interval '1 day')::int AS today`,
+      [lab.id, email],
+    );
+    if (cnt[0].mine >= MAX_ATTEMPTS_PER_STUDENT)
+      throw httpError(429, `Ви вже використали ${MAX_ATTEMPTS_PER_STUDENT} спроби для цієї лабораторної. Для перездачі зверніться до викладача.`);
+    if (cnt[0].today >= MAX_ATTEMPTS_PER_DAY) throw httpError(503, "Досягнуто денного ліміту здач. Спробуйте завтра або зверніться до викладача.");
+    if (generation.busy) throw httpError(503, "Сервер зараз перевантажений. Спробуйте за кілька хвилин.");
 
     const texts = [];
     const pdfs = [];
@@ -127,13 +135,13 @@ app.post(
         const lectureText = [lab.lecture_text, ...lf.filter((f) => f.extracted_text).map((f) => `===== ${f.name} =====\n${f.extracted_text}`)]
           .filter(Boolean)
           .join("\n\n");
-        const questions = await generateQuestions({
+        const questions = await generation.run(() => generateQuestions({
           labTitle: lab.title,
           labDescription: lab.description,
           lecture: { text: lectureText, pdfs: lf.filter((f) => f.mime === "application/pdf").map((f) => ({ name: f.name, data: f.data })) },
           submission: { text: joined.text, pdfs },
           count: lab.question_count,
-        });
+        }));
         await q(`UPDATE attempts SET status='ready', questions=$2, last_activity=now() WHERE id=$1`, [attemptId, JSON.stringify(questions)]);
       } catch (err) {
         console.error("generation failed", attemptId, err);
@@ -359,18 +367,6 @@ async function sendReport(attemptId) {
     return;
   }
 
-  // student copy: score and right/wrong per question, without the teacher's log or correct answers
-  if (attempt.student_email && !attempt.student_email_status?.startsWith("надіслано")) {
-    try {
-      const s = buildStudentReport({ attempt, lab: labs[0] });
-      await sendMail({ to: attempt.student_email, subject: s.subject, html: s.html, audience: "student" });
-      await q(`UPDATE attempts SET student_email_status='надіслано' WHERE id=$1`, [attemptId]);
-    } catch (err) {
-      console.error("student mail failed", err);
-      await q(`UPDATE attempts SET student_email_status=$2 WHERE id=$1`, [attemptId, ("помилка: " + err.message).slice(0, 300)]);
-    }
-  }
-
   if (!TEACHER_EMAIL) {
     await q(`UPDATE attempts SET email_status=$2 WHERE id=$1`, [attemptId, "TEACHER_EMAIL не задано"]);
     return;
@@ -378,7 +374,7 @@ async function sendReport(attemptId) {
   let total = 0;
   const attachments = files.filter((f) => (total += f.data.length) < 30 * 1024 * 1024);
   try {
-    await sendMail({ to: TEACHER_EMAIL, subject, html, attachments });
+    await sendMail({ to: TEACHER_EMAIL, subject, html, attachments, replyTo: attempt.student_email });
     await q(`UPDATE attempts SET email_status='надіслано' WHERE id=$1`, [attemptId]);
   } catch (err) {
     console.error("mail failed", err);
@@ -405,15 +401,27 @@ setInterval(async () => {
 }, 60_000);
 
 // ---------- admin ----------
+// password brute force: 10 wrong passwords per IP per 15 min, then locked out until the window ends
+const failedAdmin = new Map();
 function requireAdmin(req, res, next) {
+  const f = failedAdmin.get(req.ip);
+  if (f && f.until > Date.now() && f.count >= 10) {
+    return res.status(429).json({ error: "Забагато невдалих спроб входу. Спробуйте через 15 хвилин." });
+  }
   const key = String(req.get("x-admin-key") || "");
-  const a = Buffer.from(key);
-  const b = Buffer.from(ADMIN_PASSWORD);
-  if (!ADMIN_PASSWORD || a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+  const a = crypto.createHash("sha256").update(key).digest();
+  const b = crypto.createHash("sha256").update(ADMIN_PASSWORD).digest();
+  if (!ADMIN_PASSWORD || !key || !crypto.timingSafeEqual(a, b)) {
+    const cur = f && f.until > Date.now() ? f : { count: 0, until: Date.now() + 15 * 60_000 };
+    cur.count++;
+    failedAdmin.set(req.ip, cur);
     return res.status(401).json({ error: "Невірний пароль" });
   }
   next();
 }
+setInterval(() => {
+  for (const [ip, f] of failedAdmin) if (f.until <= Date.now()) failedAdmin.delete(ip);
+}, 60_000).unref();
 
 app.post("/api/admin/login", requireAdmin, (req, res) =>
   res.json({ ok: true, teacherEmail: TEACHER_EMAIL, mail: mailConfigured() }),
@@ -465,7 +473,8 @@ function labFields(body) {
 app.post(
   "/api/admin/labs",
   requireAdmin,
-  upload.array("files", 20),
+  maxBody(100 * 1024 * 1024),
+  multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024, files: 20 } }).array("files", 20),
   wrap(async (req, res) => {
     const f = labFields(req.body);
     if (!f.title) throw httpError(400, "Вкажіть назву");
@@ -482,7 +491,8 @@ app.post(
 app.put(
   "/api/admin/labs/:id",
   requireAdmin,
-  upload.array("files", 20),
+  maxBody(100 * 1024 * 1024),
+  multer({ storage: multer.memoryStorage(), limits: { fileSize: 50 * 1024 * 1024, files: 20 } }).array("files", 20),
   wrap(async (req, res) => {
     const f = labFields(req.body);
     if (!f.title) throw httpError(400, "Вкажіть назву");
@@ -525,7 +535,7 @@ app.get(
       where = "WHERE a.lab_id=$1";
     }
     const { rows } = await q(
-      `SELECT a.id, a.lab_id, l.title AS lab_title, a.student_name, a.student_group, a.student_email, a.student_email_status, a.status, a.score,
+      `SELECT a.id, a.lab_id, l.title AS lab_title, a.student_name, a.student_group, a.student_email, a.status, a.score,
         jsonb_array_length(COALESCE(a.questions,'[]'::jsonb)) AS total, a.violations, a.email_status, a.error,
         a.created_at, a.started_at, a.finished_at
        FROM attempts a JOIN labs l ON l.id=a.lab_id ${where} ORDER BY a.created_at DESC LIMIT 500`,
@@ -550,16 +560,14 @@ app.get(
 
 app.get(
   "/api/admin/files/:id",
+  requireAdmin,
   wrap(async (req, res) => {
-    // admin key passed as query param so the browser can download directly
-    req.headers["x-admin-key"] = String(req.query.key || "");
-    requireAdmin(req, res, async () => {
-      const { rows } = await q(`SELECT name, mime, data FROM attempt_files WHERE id=$1`, [req.params.id]);
-      if (!rows[0]) return res.status(404).end();
-      res.setHeader("Content-Type", rows[0].mime);
-      res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(rows[0].name)}`);
-      res.end(rows[0].data);
-    });
+    const { rows } = await q(`SELECT name, data FROM attempt_files WHERE id=$1`, [req.params.id]);
+    if (!rows[0]) return res.status(404).end();
+    // always a download, never rendered: student files may contain HTML/JS
+    res.setHeader("Content-Type", "application/octet-stream");
+    res.setHeader("Content-Disposition", `attachment; filename*=UTF-8''${encodeURIComponent(rows[0].name)}`);
+    res.end(rows[0].data);
   }),
 );
 
@@ -590,4 +598,9 @@ app.use((err, req, res, next) => {
 });
 
 await migrate();
-app.listen(PORT, () => console.log(`lab-check listening on ${PORT}`));
+const server = app.listen(PORT, () => console.log(`lab-check listening on ${PORT}`));
+// slow-client protection: drop connections that send headers/body too slowly
+server.headersTimeout = 20_000;
+server.requestTimeout = 120_000;
+server.keepAliveTimeout = 65_000;
+server.maxRequestsPerSocket = 1000;

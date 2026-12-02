@@ -161,6 +161,16 @@
     });
   }
 
+  async function download(id, name) {
+    const r = await fetch("/api/admin/files/" + id, { headers: { "x-admin-key": key } });
+    if (!r.ok) return alert("Не вдалося завантажити файл");
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(await r.blob());
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  }
+
   // ---------- attempts ----------
   const STATUS = {
     generating: ["генерація", ""],
@@ -192,7 +202,7 @@
             <td><b>${a.score ?? "—"}</b>${a.total ? " / " + a.total : ""}</td>
             <td>${a.violations ? `<span class="pill warn">${a.violations}</span>` : "0"}</td>
             <td><span class="pill ${cls}">${st}</span></td>
-            <td class="small muted">викл.: ${esc(a.email_status || "—")}${a.student_email ? `<br>студ.: ${esc(a.student_email_status || "—")}` : ""}</td>
+            <td class="small muted">${esc(a.email_status || "")}</td>
             <td class="small">${dt(a.created_at)}</td></tr>
             <tr hidden id="detail-${a.id}"><td colspan="8"></td></tr>`;
           })
@@ -249,16 +259,17 @@
       .join("");
     row.cells[0].innerHTML = `<div style="padding:8px 0 16px">
       <div class="flex" style="margin-bottom:12px">
-        ${a.files.map((f) => `<a class="btn secondary small" href="/api/admin/files/${f.id}?key=${encodeURIComponent(key)}">⬇ ${esc(f.name)}</a>`).join("")}
+        ${a.files.map((f) => `<button class="btn secondary small" data-file="${f.id}" data-name="${esc(f.name)}">⬇ ${esc(f.name)}</button>`).join("")}
         <button class="btn secondary small" data-resend="${a.id}">Надіслати звіт ще раз</button>
         <button class="btn danger small" data-delattempt="${a.id}">Видалити спробу (дозволить перездати)</button>
       </div>
       ${a.error ? `<p class="error">${esc(a.error)}</p>` : ""}
-      <p class="small muted">${a.student_email ? `Email: ${esc(a.student_email)} (лист: ${esc(a.student_email_status || "—")}) · ` : ""}${esc(a.submission_note)} · IP ${esc(a.ip)} · ${esc(a.user_agent)}</p>
+      <p class="small muted">${a.student_email ? `Email: <a href="mailto:${esc(a.student_email)}">${esc(a.student_email)}</a> · ` : ""}${esc(a.submission_note)} · IP ${esc(a.ip)} · ${esc(a.user_agent)}</p>
       <div class="row"><div><h2>Питання</h2><ol style="padding-left:18px">${qs || "<li class='muted'>Немає</li>"}</ol></div>
       <div><h2>Журнал дій</h2><table class="list">${evs || "<tr><td class='muted'>Подій немає</td></tr>"}</table></div></div>
     </div>`;
     row.hidden = false;
+    row.querySelectorAll("[data-file]").forEach((b) => (b.onclick = () => download(b.dataset.file, b.dataset.name)));
     row.querySelector("[data-resend]").onclick = async (e) => {
       e.target.disabled = true;
       const r = await api(`/api/admin/attempts/${id}/resend`, { method: "POST" });

@@ -3,6 +3,8 @@ import mammoth from "mammoth";
 import path from "node:path";
 
 const MAX_TEXT_CHARS = 250_000;
+const MAX_ZIP_ENTRIES = 3000;
+const MAX_ZIP_TOTAL = 60 * 1024 * 1024; // declared uncompressed size of all entries
 
 const SKIP_DIRS = /(^|\/)(node_modules|\.git|\.idea|\.vscode|__pycache__|\.venv|venv|bin|obj|build|dist|target|out|\.gradle|\.next|__MACOSX)(\/|$)/i;
 
@@ -72,13 +74,23 @@ export async function extractFile(name, buf, depth = 0) {
       out.pdfs.push({ name, data: buf });
     } else if (ext === ".zip" && depth < 2) {
       const zip = new AdmZip(buf);
-      for (const e of zip.getEntries()) {
+      const entries = zip.getEntries();
+      if (entries.length > MAX_ZIP_ENTRIES) throw new Error("too many entries");
+      let declared = 0;
+      for (const e of entries) declared += e.header.size;
+      if (declared > MAX_ZIP_TOTAL) throw new Error("archive too large when unpacked");
+      for (const e of entries) {
         if (e.isDirectory || SKIP_DIRS.test(e.entryName)) continue;
         if (e.header.size > 5 * 1024 * 1024) {
           out.skipped.push(`${name}/${e.entryName}`);
           continue;
         }
-        const inner = await extractFile(`${name}/${e.entryName}`, e.getData(), depth + 1);
+        const data = e.getData();
+        if (data.length > 5 * 1024 * 1024) {
+          out.skipped.push(`${name}/${e.entryName}`); // declared size lied
+          continue;
+        }
+        const inner = await extractFile(`${name}/${e.entryName}`, data, depth + 1);
         out.texts.push(...inner.texts);
         out.pdfs.push(...inner.pdfs);
         out.skipped.push(...inner.skipped);
