@@ -23,9 +23,9 @@ const LOGGED = new Set([
   "select_all", "resize", "reload", "fullscreen_enter", "key_press",
 ]);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-const MAX_ATTEMPTS_PER_STUDENT = Number(process.env.MAX_ATTEMPTS_PER_STUDENT || 3); // per lab, per email
+const MAX_ATTEMPTS_PER_STUDENT = Number(process.env.MAX_ATTEMPTS_PER_STUDENT || 2); // per lab, per email
 const MAX_ATTEMPTS_PER_DAY = Number(process.env.MAX_ATTEMPTS_PER_DAY || 300); // whole site, protects the API budget
-const generation = new Semaphore(Number(process.env.GENERATION_CONCURRENCY || 4), 100);
+const generation = new Semaphore(Number(process.env.GENERATION_CONCURRENCY || 8), 100);
 
 const app = express();
 app.disable("x-powered-by");
@@ -35,7 +35,7 @@ app.set("trust proxy", Number(process.env.TRUSTED_PROXY_HOPS || 2));
 app.use(securityHeaders);
 // whole class may sit behind one university NAT IP, so per-IP limits are generous;
 // per-token and per-student limits below do the precise work
-app.use("/api", rateLimit({ name: "ip", max: 600, windowMs: 60_000 }));
+app.use("/api", rateLimit({ name: "ip", max: Number(process.env.IP_LIMIT_PER_MIN || 2000), windowMs: 60_000 }));
 app.use("/api/attempts/:token", rateLimit({ name: "token", max: 120, windowMs: 60_000, keyFn: (req) => req.params.token }));
 app.use(express.json({ limit: "20kb" }));
 app.use(express.static(path.join(__dirname, "..", "public"), { extensions: ["html"] }));
@@ -71,7 +71,7 @@ app.get(
 // ---------- student: submit work ----------
 app.post(
   "/api/attempts",
-  rateLimit({ name: "submit", max: 60, windowMs: 60 * 60_000, message: "Забагато здач з цієї мережі. Спробуйте пізніше." }),
+  rateLimit({ name: "submit", max: Number(process.env.SUBMITS_PER_HOUR_PER_IP || 100), windowMs: 60 * 60_000, message: "Забагато здач з цієї мережі. Спробуйте пізніше." }),
   maxBody(50 * 1024 * 1024),
   upload.array("files", 20),
   wrap(async (req, res) => {
