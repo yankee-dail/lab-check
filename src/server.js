@@ -363,7 +363,7 @@ async function sendReport(attemptId) {
   if (attempt.student_email && !attempt.student_email_status?.startsWith("надіслано")) {
     try {
       const s = buildStudentReport({ attempt, lab: labs[0] });
-      await sendMail({ to: attempt.student_email, subject: s.subject, html: s.html });
+      await sendMail({ to: attempt.student_email, subject: s.subject, html: s.html, audience: "student" });
       await q(`UPDATE attempts SET student_email_status='надіслано' WHERE id=$1`, [attemptId]);
     } catch (err) {
       console.error("student mail failed", err);

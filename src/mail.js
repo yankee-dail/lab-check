@@ -150,12 +150,46 @@ export function buildStudentReport({ attempt, lab }) {
   return { subject: `Результат тесту: ${lab.title} — ${score}/${total}`, html };
 }
 
+const appsScriptConfigured = () => Boolean(process.env.GAS_MAIL_URL && process.env.GAS_MAIL_SECRET);
+
 export function mailConfigured() {
-  return Boolean(process.env.RESEND_API_KEY);
+  return Boolean(process.env.RESEND_API_KEY) || appsScriptConfigured();
 }
 
-/** attachments: [{name, data(Buffer)}] */
-export async function sendMail({ to, subject, html, attachments = [] }) {
+/** Sends through a Google Apps Script web app (apps-script/mailer.gs) from the teacher's own Gmail. */
+async function sendViaAppsScript({ to, subject, html, attachments }) {
+  const res = await fetch(process.env.GAS_MAIL_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain;charset=utf-8" },
+    body: JSON.stringify({
+      secret: process.env.GAS_MAIL_SECRET,
+      to,
+      subject,
+      html,
+      name: process.env.MAIL_NAME || "Lab Check",
+      attachments: attachments.map((a) => ({ name: a.name, data: Buffer.from(a.data).toString("base64") })),
+    }),
+    redirect: "follow",
+  });
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`Apps Script ${res.status}: ${text.slice(0, 200)}`);
+  }
+  if (!data.ok) throw new Error(`Apps Script: ${data.error}`);
+}
+
+/**
+ * attachments: [{name, data(Buffer)}]
+ * audience "student" prefers Gmail via Apps Script (Resend without a domain only reaches the account owner);
+ * the teacher report prefers Resend and falls back to Apps Script.
+ */
+export async function sendMail({ to, subject, html, attachments = [], audience = "teacher" }) {
+  if (audience === "student" && appsScriptConfigured()) return sendViaAppsScript({ to, subject, html, attachments });
+  if (!process.env.RESEND_API_KEY && appsScriptConfigured()) return sendViaAppsScript({ to, subject, html, attachments });
+
   const from = process.env.MAIL_FROM || "Lab Check <onboarding@resend.dev>";
 
   if (process.env.RESEND_API_KEY) {
