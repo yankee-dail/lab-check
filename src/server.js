@@ -29,9 +29,9 @@ const generation = new Semaphore(Number(process.env.GENERATION_CONCURRENCY || 4)
 
 const app = express();
 app.disable("x-powered-by");
-// Railway's edge is the single proxy in front of the app: take the client IP it appended,
-// not the left-most X-Forwarded-For value, which the client can forge.
-app.set("trust proxy", 1);
+// Railway: client -> edge (appends to X-Forwarded-For, drops client-sent values) -> internal proxy -> app.
+// Trust exactly those two hops so req.ip is the real client and can't be forged. Check with /api/admin/whoami.
+app.set("trust proxy", Number(process.env.TRUSTED_PROXY_HOPS || 2));
 app.use(securityHeaders);
 // whole class may sit behind one university NAT IP, so per-IP limits are generous;
 // per-token and per-student limits below do the precise work
@@ -422,6 +422,10 @@ function requireAdmin(req, res, next) {
 setInterval(() => {
   for (const [ip, f] of failedAdmin) if (f.until <= Date.now()) failedAdmin.delete(ip);
 }, 60_000).unref();
+
+app.get("/api/admin/whoami", requireAdmin, (req, res) =>
+  res.json({ ip: req.ip, ips: req.ips, xff: req.get("x-forwarded-for"), xreal: req.get("x-real-ip"), remote: req.socket.remoteAddress }),
+);
 
 app.post("/api/admin/login", requireAdmin, (req, res) =>
   res.json({ ok: true, teacherEmail: TEACHER_EMAIL, mail: mailConfigured() }),
