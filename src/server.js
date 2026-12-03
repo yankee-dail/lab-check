@@ -23,7 +23,7 @@ const LOGGED = new Set([
   "select_all", "resize", "reload", "fullscreen_enter", "key_press",
 ]);
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-const MAX_ATTEMPTS_PER_STUDENT = Number(process.env.MAX_ATTEMPTS_PER_STUDENT || 2); // per lab, per email
+const MAX_ATTEMPTS_PER_STUDENT = Number(process.env.MAX_ATTEMPTS_PER_STUDENT || 3); // per lab, per email
 const MAX_ATTEMPTS_PER_DAY = Number(process.env.MAX_ATTEMPTS_PER_DAY || 300); // whole site, protects the API budget
 const generation = new Semaphore(Number(process.env.GENERATION_CONCURRENCY || 8), 100);
 
@@ -145,7 +145,12 @@ app.post(
         await q(`UPDATE attempts SET status='ready', questions=$2, last_activity=now() WHERE id=$1`, [attemptId, JSON.stringify(questions)]);
       } catch (err) {
         console.error("generation failed", attemptId, err);
-        await q(`UPDATE attempts SET status='failed', error=$2 WHERE id=$1`, [attemptId, String(err.message || err).slice(0, 500)]);
+        const service = isServiceError(err);
+        await q(`UPDATE attempts SET status='failed', error=$2 WHERE id=$1`, [
+          attemptId,
+          ((service ? "[service] " : "") + String(err.message || err)).slice(0, 500),
+        ]);
+        if (service) alertTeacher(err).catch((e) => console.error("alert failed", e));
       }
     })();
   }),
@@ -221,11 +226,41 @@ async function advanceTimeouts(db, a, ctx) {
   return next;
 }
 
+/** Problems on the question-generator side (no credits, bad key, overload) — not the student's fault. */
+function isServiceError(err) {
+  const st = err?.status;
+  const msg = String(err?.message || "");
+  return st === 401 || st === 403 || st === 429 || st >= 500 || /credit balance|billing|overloaded|api key/i.test(msg);
+}
+
+let lastAlert = 0;
+async function alertTeacher(err) {
+  if (!TEACHER_EMAIL || !mailConfigured() || Date.now() - lastAlert < 30 * 60_000) return;
+  lastAlert = Date.now();
+  const msg = String(err?.message || err);
+  const credits = /credit balance/i.test(msg);
+  await sendMail({
+    to: TEACHER_EMAIL,
+    subject: credits ? "Lab Check: закінчились кредити — студенти не можуть скласти тест" : "Lab Check: помилка генерації питань",
+    html: `<div style="font-family:Arial,sans-serif">
+      <p><b>${credits ? "На акаунті Anthropic закінчився баланс." : "Сервіс генерації питань повертає помилку."}</b>
+      Студенти зараз бачать повідомлення «Сервіс тимчасово недоступний», їхні спроби не зараховуються.</p>
+      ${credits ? '<p>Поповніть баланс: <a href="https://console.anthropic.com/settings/billing">console.anthropic.com → Billing</a>. Після поповнення все запрацює саме, перезапуск не потрібен.</p>' : ""}
+      <pre style="background:#f5f5f5;padding:8px;white-space:pre-wrap;font-size:12px">${msg.replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]).slice(0, 600)}</pre>
+      <p style="color:#888;font-size:12px">Наступний такий лист — не раніше ніж через 30 хвилин.</p></div>`,
+  });
+}
+
 function publicState(a) {
   const total = a.questions?.length || a.question_count;
   return {
     status: a.status,
-    error: a.status === "failed" ? "Не вдалося скласти тест по цих файлах. Спробуйте ще раз або зверніться до викладача." : undefined,
+    error:
+      a.status !== "failed"
+        ? undefined
+        : String(a.error || "").startsWith("[service] ")
+          ? "Сервіс тимчасово недоступний з технічних причин. Спробу не зараховано — повторіть трохи пізніше, викладача вже повідомлено."
+          : "Не вдалося скласти тест по цих файлах. Спробуйте ще раз або зверніться до викладача.",
     labTitle: a.lab_title,
     studentName: a.student_name,
     total,
